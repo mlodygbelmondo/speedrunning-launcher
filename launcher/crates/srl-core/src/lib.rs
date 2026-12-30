@@ -3,6 +3,7 @@
 pub mod account;
 pub mod download;
 pub mod mode;
+mod parts;
 pub mod paths;
 pub mod progress;
 pub mod shared;

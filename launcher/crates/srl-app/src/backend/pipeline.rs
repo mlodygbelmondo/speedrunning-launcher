@@ -39,7 +39,8 @@ use srl_core::{
     Downloader, Instance, Mode, OfflineAccount, Paths, Progress, ProgressFn, Stage, Unit,
 };
 use srl_game::{
-    GameAccount, GameExit, GameInstaller, GameProcess, Installed, LaunchOptions, READY_MARKERS,
+    GameAccount, GameExit, GameInstaller, GameProcess, Installed, LaunchOptions, ProcessId,
+    READY_MARKERS,
 };
 use srl_mods::{
     GameToken, InstallReport, InstanceGuard, ModMeta, ModSet, Os, Plan, ResolveOptions,
@@ -161,7 +162,7 @@ pub enum Local {
 
 impl Core {
     pub fn new(paths: Paths) -> Result<Self> {
-        let downloader = Downloader::new()?;
+        let downloader = Downloader::with_parts_in(paths.downloads())?;
         Ok(Self {
             installer: GameInstaller::new(paths.clone(), downloader.clone()),
             tools: Tools::new(paths.clone(), downloader.clone()),
@@ -437,6 +438,7 @@ impl Core {
             pid: process.pid(),
             started: unix_now(),
             game_dir: prepared.installed.game_dir.clone(),
+            game: None,
         };
         if let Err(e) = write_json(&pid_file, &stamp).await {
             eprintln!("could not write {}: {e:#}", pid_file.display());
@@ -588,9 +590,8 @@ impl Core {
         if self.guard.is_game_running(instance) {
             return None;
         }
-        let stamp: PidFile =
-            serde_json::from_slice(&std::fs::read(self.pid_file(instance)).ok()?).ok()?;
-        is_our_game(&stamp).then_some(stamp.pid)
+        let stamp = PidFile::read(&self.pid_file(instance))?;
+        is_our_game(&stamp).then(|| stamp.game_pid())
     }
 
     /// At launcher start: takes over the games an earlier launcher session left running (it was
@@ -647,7 +648,7 @@ impl Core {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let instance = Instance::from_id(name.strip_suffix(".pid")?)?;
-                serde_json::from_slice(&std::fs::read(self.pid_file(instance)).ok()?).ok()
+                PidFile::read(&self.pid_file(instance))
             })
             .collect();
         self.tools
@@ -726,8 +727,32 @@ pub enum Startup {
 impl Game {
     /// Waits until the game's log shows the title screen loading (`READY_MARKERS`), or the game
     /// exits first, or `limit` passes. Reads only what the log gained since the last look, four
-    /// times a second, and only during startup.
+    /// times a second, and only during startup. A game that is up by then gets its own process
+    /// into the pid file.
     pub async fn startup(&self, limit: Duration) -> Startup {
+        let startup = self.watch_startup(limit).await;
+        if matches!(startup, Startup::Ready(_) | Startup::TimedOut) {
+            self.note_process().await;
+        }
+        startup
+    }
+
+    /// Adds the game's own process to the pid file, so a later launcher session knows the game
+    /// even when the wrapper it was started in (waywall) has gone.
+    async fn note_process(&self) {
+        let Some(game) = self.process.game_id().await else {
+            return;
+        };
+        let Some(mut stamp) = PidFile::read(&self.pid_file) else {
+            return;
+        };
+        stamp.game = Some(game);
+        if let Err(e) = write_json(&self.pid_file, &stamp).await {
+            eprintln!("could not write {}: {e:#}", self.pid_file.display());
+        }
+    }
+
+    async fn watch_startup(&self, limit: Duration) -> Startup {
         let started = Instant::now();
         let mut log = LogScan::default();
         let path = self.process.log_path();
@@ -1237,10 +1262,25 @@ fn fabric_mod(bytes: &[u8]) -> Option<(Option<String>, Option<String>)> {
 /// there.
 #[derive(Serialize, Deserialize)]
 struct PidFile {
+    /// What the launcher started: the game, or the wrapper it runs in (waywall).
     pid: u32,
     /// Seconds since the Unix epoch when the launcher started it.
     started: u64,
     game_dir: PathBuf,
+    /// The game's own process, once it is up (Linux). Only its pid and start time: its command
+    /// line has the access token in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    game: Option<ProcessId>,
+}
+
+impl PidFile {
+    fn read(path: &Path) -> Option<PidFile> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    fn game_pid(&self) -> u32 {
+        self.game.map_or(self.pid, |g| g.pid)
+    }
 }
 
 fn unix_now() -> u64 {
@@ -1254,8 +1294,12 @@ fn unix_now() -> u64 {
 /// got the same pid later).
 #[cfg(target_os = "linux")]
 fn is_our_game(stamp: &PidFile) -> bool {
-    // The game's command line names its game directory (`--gameDir`).
-    let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", stamp.pid)) else {
+    if stamp.game.is_some_and(|g| !g.is_running()) {
+        return false;
+    }
+    // The game's command line names its game directory (`--gameDir`). It still tells after a
+    // reboot, when a pid and a start time could match by chance.
+    let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", stamp.game_pid())) else {
         return false;
     };
     let dir = stamp.game_dir.to_string_lossy();
@@ -1730,6 +1774,367 @@ A potential solution has been determined, this may resolve your problem:
         std::fs::remove_file(&java).unwrap();
         assert_eq!(core.local_state(custom), Local::NotInstalled);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A launch of RSG with shell scripts for Java and for a wrapper (as waywall) in folders with
+    /// spaces in their names. No Minecraft, no network, nothing outside a temp folder.
+    #[cfg(target_os = "linux")]
+    struct FakeGame {
+        root: PathBuf,
+        prepared: Prepared,
+        /// `prepared.installed` with Java, and with the wrapper around it.
+        direct: Installed,
+        wrapped: Installed,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FakeGame {
+        const RSG: Instance = Instance::Mode(Mode::Rsg);
+
+        fn new(name: &str) -> FakeGame {
+            let root = std::env::temp_dir().join(format!("srl app {name} {}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let game_dir = Paths::new(root.join("my data")).game_dir(Self::RSG);
+            std::fs::create_dir_all(&game_dir).unwrap();
+            // The programs are links to `sh`, with their scripts as the first argument.
+            let program = |name: &str, script: &str| {
+                let exe = root.join(name);
+                std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink("/bin/sh", &exe).unwrap();
+                let file = exe.with_extension("sh");
+                std::fs::write(&file, script).unwrap();
+                (exe, file.display().to_string())
+            };
+            // What it does is in the game folder's `do` file. The helper is a process of the
+            // game's that names its folder too and stays after it.
+            let (java, java_sh) = program(
+                "java 21/bin/java",
+                "case \"$(cat do)\" in\n\
+                 crash) echo 'Could not reserve enough space for object heap'; exit 1 ;;\n\
+                 quit) echo 'Sound engine started'; sleep 0.5; exit 0 ;;\n\
+                 helper) sh -c 'echo $$ > helper.pid; while :; do sleep 0.05; done' \
+                 helper --gameDir \"$PWD\" & ;;\n\
+                 esac\n\
+                 rm -f world\n\
+                 trap 'echo Stopping!; sleep 1; echo saved > world; exit 143' TERM\n\
+                 echo $$ > java.pid\n\
+                 echo 'Sound engine started'\n\
+                 while :; do sleep 0.05; done\n",
+            );
+            let (waywall, waywall_sh) = program("my tools/waywall", "shift 2\n\"$@\" &\nwait $!\n");
+            // The version's JVM arguments, after the program: the script, and for the wrapper the
+            // game's command (`waywall wrap -- <java> <args>`).
+            let version = |jvm: &[&str]| {
+                let jvm = [jvm, &["-cp", "${classpath}"]].concat();
+                serde_json::from_value(serde_json::json!({
+                    "id": "fake",
+                    "mainClass": "Main",
+                    "arguments": { "jvm": jvm, "game": ["--gameDir", "${game_directory}"] },
+                }))
+                .unwrap()
+            };
+            let direct = Installed {
+                instance: Self::RSG,
+                profile: srl_game::profile(Mode::Rsg),
+                minecraft_version: "1.16.1".into(),
+                version_id: "fake".into(),
+                fabric_loader: "0".into(),
+                java: srl_game::JavaRuntime {
+                    component: "java-runtime-delta".into(),
+                    version: "21".into(),
+                    home: root.join("java 21"),
+                    executable: java.clone(),
+                },
+                version: version(&[&java_sh]),
+                classpath: vec![root.join("my data/libraries/a.jar")],
+                natives_dir: root.join("natives"),
+                libraries_dir: root.join("libraries"),
+                assets_dir: root.join("assets"),
+                asset_index: "1.16".into(),
+                log_config: None,
+                game_dir,
+                warnings: Vec::new(),
+            };
+            let mut wrapped = direct.clone();
+            wrapped.java.executable = waywall;
+            let java_exe = java.display().to_string();
+            wrapped.version = version(&[&waywall_sh, "wrap", "--", &java_exe, &java_sh]);
+            let prepared = Prepared {
+                installed: direct.clone(),
+                mods: ModSet {
+                    instance: Self::RSG,
+                    os: Os::current(),
+                    minecraft_version: "1.16.1".into(),
+                    mods: Vec::new(),
+                    notes: Vec::new(),
+                    known: Default::default(),
+                    keep_installed: Vec::new(),
+                },
+                report: InstallReport::default(),
+                record: InstallRecord {
+                    minecraft_version: "1.16.1".into(),
+                    version_id: "fake".into(),
+                    fabric_loader: "0".into(),
+                    java_version: "21".into(),
+                    java_executable: java,
+                    mods: Vec::new(),
+                    disk: 0,
+                },
+                notes: Vec::new(),
+                tools: ToolSelection::default(),
+                tool_notes: Vec::new(),
+                rules_mode: Mode::Rsg,
+            };
+            FakeGame {
+                root,
+                prepared,
+                direct,
+                wrapped,
+            }
+        }
+
+        /// The launcher, opened on this data folder.
+        fn core(&self) -> Core {
+            Core::new(Paths::new(self.root.join("my data"))).unwrap()
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.direct.game_dir.join(name)
+        }
+
+        fn pid_in(&self, name: &str) -> Option<u32> {
+            std::fs::read_to_string(self.file(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+
+        async fn launch(&self, core: &Core, what: &str) -> Result<Game> {
+            std::fs::write(self.file("do"), what).unwrap();
+            let settings = Settings::default();
+            let account = GameAccount::Offline(offline_account(&settings));
+            core.launch(&self.prepared, &settings, account).await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FakeGame {
+        /// Nothing a failed test started outlives it.
+        fn drop(&mut self) {
+            for pid in ["java.pid", "helper.pid"]
+                .iter()
+                .filter_map(|f| self.pid_in(f))
+                .filter(|p| running(*p))
+            {
+                end(pid);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.rsplit_once(") ").is_none_or(|(_, r)| r.starts_with('Z')))
+    }
+
+    /// SIGKILL to one process a test here started.
+    #[cfg(target_os = "linux")]
+    fn end(pid: u32) {
+        // SAFETY: a plain signal to a positive pid.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+
+    /// The states of a launch, one right after the other in one folder: a Java that can't start, a
+    /// crash before the title screen, a running game (a second launch is refused), a stop, a game
+    /// in a wrapper that saves after the wrapper is told to stop or after it is gone, and a game
+    /// that quits by itself. After each the next launch works.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_end_of_a_launch_leaves_the_next_one_working() {
+        let mut fake = FakeGame::new("launch");
+        let core = fake.core();
+        let rsg = FakeGame::RSG;
+        let limit = Duration::from_secs(10);
+        let idle = || !core.game_running(rsg) && !core.pid_file(rsg).exists();
+
+        // Java can't be started.
+        fake.prepared.installed.java.executable = fake.root.join("java 21/bin/missing");
+        let err = fake.launch(&core, "run").await.err().unwrap();
+        assert!(format!("{err:#}").contains("missing"), "{err:#}");
+        assert!(idle());
+        fake.prepared.installed = fake.direct.clone();
+
+        // It dies before its title screen.
+        let game = fake.launch(&core, "crash").await.unwrap();
+        let log = game.process.log_path().to_path_buf();
+        let Startup::Exited(exit) = game.startup(limit).await else {
+            panic!("the crash was not seen");
+        };
+        game.wait().await;
+        assert_eq!(
+            startup_failure(exit, &log),
+            FailDetail::Exited {
+                code: Some(1),
+                said: Some("Could not reserve enough space for object heap".into())
+            }
+        );
+        assert!(idle());
+
+        // It runs; launched again meanwhile, nothing starts and the running game stays.
+        let game = fake.launch(&core, "run").await.unwrap();
+        assert!(matches!(game.startup(limit).await, Startup::Ready(_)));
+        assert!(core.game_running(rsg) && core.pid_file(rsg).exists());
+        let err = fake.launch(&core, "run").await.err().unwrap();
+        assert!(format!("{err:#}").contains("is running"), "{err:#}");
+        assert!(game.process.is_running() && core.game_running(rsg));
+
+        // Stopped: it saves, then the folder is free.
+        let report = game.process.stop_detailed(limit).await;
+        assert_eq!(report.escalated, None);
+        assert!(fake.file("world").is_file());
+        game.wait().await;
+        assert!(idle());
+
+        // In a wrapper: the pid file and the folder stay the game's until it has saved, whether
+        // the wrapper is still there or went first.
+        fake.prepared.installed = fake.wrapped.clone();
+        for wrapper_dies in [false, true] {
+            let game = fake.launch(&core, "run").await.unwrap();
+            assert!(matches!(game.startup(limit).await, Startup::Ready(_)));
+            if wrapper_dies {
+                end(game.process.pid());
+            }
+            // `wait` frees the folder as soon as it sees the exit, as in a real Play.
+            let process = game.process.clone();
+            let meanwhile = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let still_saving = !fake.file("world").exists();
+                let pid_file = core.pid_file(rsg).exists();
+                let refused = match fake.launch(&core, "run").await {
+                    Ok(second) => {
+                        second.process.kill().await;
+                        None
+                    }
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                (still_saving, pid_file, refused)
+            };
+            let (report, _, (still_saving, pid_file, refused)) =
+                tokio::join!(process.stop_detailed(limit), game.wait(), meanwhile);
+            assert!(still_saving, "the game saved too fast to tell");
+            let refused = refused.expect("a second game started while the first still saved");
+            assert!(refused.contains("is running"), "{refused}");
+            assert!(pid_file, "no pid file while the game still saved");
+            assert_eq!(report.escalated, None);
+            assert!(fake.file("world").is_file());
+            assert!(idle());
+        }
+
+        // It quits by itself.
+        fake.prepared.installed = fake.direct.clone();
+        let game = fake.launch(&core, "quit").await.unwrap();
+        assert!(matches!(game.startup(limit).await, Startup::Ready(_)));
+        assert!(game.wait().await.success);
+        assert!(idle());
+    }
+
+    /// The wrapper goes first, then the launcher closes and opens again while the game still
+    /// runs. The new session knows the game: no Play starts in its folder, Stop lets it save, and
+    /// once it has gone the next launch works. A helper the game left, or a later process under
+    /// the game's old pid, is never taken for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_game_its_wrapper_left_is_known_after_a_restart() {
+        let limit = Duration::from_secs(10);
+        let rsg = FakeGame::RSG;
+        let mut fake = FakeGame::new("restart");
+        fake.prepared.installed = fake.wrapped.clone();
+        // Each session has its own runtime: closing the launcher ends everything that ran on it.
+        let session = || tokio::runtime::Runtime::new().unwrap();
+
+        let first = session();
+        first.block_on(async {
+            let game = fake.launch(&fake.core(), "helper").await.unwrap();
+            assert!(matches!(game.startup(limit).await, Startup::Ready(_)));
+            end(game.process.pid());
+            while running(game.process.pid()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        first.shutdown_timeout(Duration::from_secs(1));
+        let java = fake.pid_in("java.pid").unwrap();
+        assert!(running(java) && !fake.file("world").exists());
+        let pid_file = fake.core().pid_file(rsg);
+        let noted = std::fs::read(&pid_file).unwrap();
+
+        session().block_on(async {
+            let core = fake.core();
+            // Play asks this first (`prepare_instance`), then launches.
+            if !core.game_running(rsg) {
+                let second = fake.launch(&core, "run").await.unwrap();
+                second.process.kill().await;
+                end(java);
+                panic!("a second game started in the folder of a running one");
+            }
+            for mode in [Mode::Rsg, Mode::Ssg] {
+                let rules = Settings::default().mod_rules();
+                let tools = ToolSelection::default();
+                let play = core.prepare_instance(mode.into(), &rules, &tools, None);
+                let refused = format!("{:#}", play.await.err().expect("a Play went on"));
+                assert!(refused.contains("still running"), "{refused}");
+            }
+            let mut games = core.adopt_earlier_games();
+            assert_eq!(games.len(), 1);
+            let game = games.remove(0);
+            assert_eq!(game.process.pid(), java);
+            let report = game.process.stop_detailed(limit).await;
+            assert_eq!(report.escalated, None);
+            assert!(fake.file("world").exists() && !running(java));
+            game.wait().await;
+            assert!(!core.game_running(rsg) && !pid_file.exists());
+        });
+
+        // Closed again before the game had gone, so its pid file is still there. The helper runs,
+        // the game doesn't.
+        std::fs::write(&pid_file, &noted).unwrap();
+        let helper = fake.pid_in("helper.pid").unwrap();
+        assert!(running(helper));
+        assert!(!fake.core().game_running(rsg));
+        // A later process that names the folder too, under the game's old pid.
+        let mut later = std::process::Command::new("sh")
+            .args(["-c", "while :; do sleep 0.05; done", "sh", "--gameDir"])
+            .arg(&fake.direct.game_dir)
+            .spawn()
+            .unwrap();
+        let mut reused: serde_json::Value = serde_json::from_slice(&noted).unwrap();
+        reused["game"]["pid"] = later.id().into();
+        std::fs::write(&pid_file, reused.to_string()).unwrap();
+        let taken = fake.core().game_running(rsg);
+        later.kill().unwrap();
+        later.wait().unwrap();
+        assert!(!taken, "another process was taken for the game");
+
+        // Nothing of the command line is in the file.
+        let keys = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            keys(&reused),
+            named(&["pid", "started", "game_dir", "game"])
+        );
+        assert_eq!(keys(&reused["game"]), named(&["pid", "start_ticks"]));
+
+        fake.prepared.installed = fake.direct.clone();
+        session().block_on(async {
+            let core = fake.core();
+            let game = fake.launch(&core, "quit").await.unwrap();
+            assert!(matches!(game.startup(limit).await, Startup::Ready(_)));
+            assert!(game.wait().await.success);
+            assert!(!core.game_running(rsg));
+        });
     }
 
     #[test]

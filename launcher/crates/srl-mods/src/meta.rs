@@ -21,7 +21,7 @@ pub const MODS_URL: &str = "https://meta.mc.sr/schema-7/mods.json";
 /// Draftout's allowed extras.
 pub const EXTRA_URL: &str = "https://meta.mc.sr/schema-7/extra.json";
 /// The legal authority (rule A.8.5): a jar not listed here by sha512 is not legal.
-pub const LEGAL_BUILDS_URL: &str = "https://raw.githubusercontent.com/Minecraft-Java-Edition-Speedrunning/legal-mods/main/legal-builds.csv";
+pub const LEGAL_BUILDS_URL: &str = "https://raw.githubusercontent.com/Minecraft-Java-Edition-Speedrunning/legal-builds/main/legal-builds.csv";
 /// Mods legal only in some categories, e.g. `{"ssg-only": ["chunkcacher", "setspawnmod"]}`.
 pub const CONDITIONAL_URL: &str = "https://raw.githubusercontent.com/Minecraft-Java-Edition-Speedrunning/legal-mods/main/conditional-mods.json";
 

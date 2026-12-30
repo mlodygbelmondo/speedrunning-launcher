@@ -21,6 +21,8 @@
 //!                            settings.json)
 //!   trash/                   deleted custom instances, `custom-<n>-<unix time>/`, until the
 //!                            player removes them
+//!   downloads/<id>/          files a launcher process is still downloading; it holds
+//!                            `<id>.lock` while it runs, and the next one removes what it left
 //!   logs/                    launcher log and the last game log of each mode
 //! ```
 //!
@@ -76,6 +78,10 @@ impl Paths {
     }
     pub fn meta(&self) -> PathBuf {
         self.root.join("meta")
+    }
+    /// Files still being downloaded, for [`crate::Downloader::with_parts_in`].
+    pub fn downloads(&self) -> PathBuf {
+        self.root.join("downloads")
     }
     pub fn versions(&self) -> PathBuf {
         self.root.join("versions")

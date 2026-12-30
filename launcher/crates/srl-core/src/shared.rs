@@ -17,6 +17,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::UNIX_EPOCH,
@@ -130,10 +131,13 @@ pub fn switch_to(paths: &Paths, mode: Mode) -> Result<()> {
         bail!("{} does not use the shared directory", mode.id());
     }
     let mut state = load_strict(paths)?;
-    if state.current == Some(mode) && state.switching_to.is_none() {
-        return Ok(());
-    }
     let game = shared_dir(paths);
+    if state.current == Some(mode) && state.switching_to.is_none() {
+        // A switch away from `mode` that failed (or died) partway left the files it had already
+        // moved aside. They come back now: else the game starts from Atum's defaults, and the
+        // next switch puts those over the player's settings.
+        return bring_back(&mode_files(paths, mode), &game);
+    }
     // With no known previous mode (and no interrupted switch), the files in place are the ones
     // the player has always used: they become this mode's.
     let active = state.current.or(state.switching_to);
@@ -149,10 +153,7 @@ pub fn switch_to(paths: &Paths, mode: Mode) -> Result<()> {
             state.switching_to = Some(mode);
             save(paths, &state)?;
         }
-        let own = mode_files(paths, mode);
-        for rel in PER_MODE_FILES {
-            stash_file(&own.join(rel), &game.join(rel))?;
-        }
+        bring_back(&mode_files(paths, mode), &game)?;
     }
     state.current = Some(mode);
     state.switching_to = None;
@@ -170,14 +171,105 @@ pub fn per_mode_file(paths: &Paths, mode: Mode, rel: &str) -> PathBuf {
     }
 }
 
+/// Moves a mode's own files from `aside` into the game directory. A file that is there by now was
+/// written after the mode's copy went aside, so it is the newer one and stays; the older copy
+/// makes way ([`retire`]), so it can't come back later.
+fn bring_back(aside: &Path, game: &Path) -> Result<()> {
+    for rel in PER_MODE_FILES {
+        let (from, to) = (aside.join(rel), game.join(rel));
+        if !from.is_file() {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        match place(&from, &to) {
+            Ok(()) => {
+                fs::remove_file(&from).with_context(|| format!("removing {}", from.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !to.is_dir() => {
+                retire(&from, &to)?;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("moving {} to {}", from.display(), to.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes `old`, a mode's copy that the later `newer` takes the place of. What it says is kept as
+/// `<file>.replaced`, where no switch looks: it may be the only copy of the player's settings. A
+/// name that is taken is passed over (`-2`, `-3`, … as for the import's backups), so neither an
+/// earlier copy nor a file of the player's is ever lost to a later one.
+fn retire(old: &Path, newer: &Path) -> Result<()> {
+    // The same: an earlier try ended between placing the file and removing it.
+    if !same_file(old, newer) {
+        let mut base = old.as_os_str().to_os_string();
+        base.push(".replaced");
+        let mut kept = PathBuf::from(&base);
+        let mut n = 2;
+        while let Err(e) = place(old, &kept) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e).with_context(|| format!("keeping {}", old.display()));
+            }
+            // Kept already, by a try that ended before removing it.
+            if same_file(old, &kept) {
+                break;
+            }
+            let mut name = base.clone();
+            name.push(format!("-{n}"));
+            kept = name.into();
+            n += 1;
+        }
+    }
+    fs::remove_file(old).with_context(|| format!("removing {}", old.display()))
+}
+
+/// Whether both are files (not links) with the same content. False if one can't be read.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let read = |p: &Path| {
+        let is_file = fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+        is_file.then(|| fs::read(p).ok()).flatten()
+    };
+    read(a).is_some_and(|a| Some(a) == read(b))
+}
+
+/// Gives the file `from` the name `to` as well, or fails with `AlreadyExists`. The system decides
+/// in one step, so a file written to `to` at any moment is never replaced (`fs::rename` would).
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    tests::before_place();
+    match fs::hard_link(from, to) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => copy_new(from, to),
+        done => done,
+    }
+}
+
+/// [`place`] on a file system without hard links (FAT, some network drives).
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let bytes = fs::read(from)?;
+    let mut file = fs::File::options().write(true).create_new(true).open(to)?;
+    file.write_all(&bytes).inspect_err(|_| {
+        // Ours, and only a part of the settings: the next try starts over.
+        let _ = fs::remove_file(to);
+    })
+}
+
 /// Moves `from` to `to` (replacing `to`) if `from` exists; leaves `to` untouched when `from` is
-/// absent so retrying after a partial failure never deletes a file that was already moved.
+/// absent so retrying after a partial failure never deletes a file that was already moved. A copy
+/// at `to` is one that a failed switch left there: `from` is newer, and the copy is kept
+/// ([`retire`]).
 fn stash_file(from: &Path, to: &Path) -> Result<()> {
     if !from.is_file() {
         return Ok(());
     }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    if to.is_file() {
+        retire(to, from)?;
     }
     match fs::remove_file(to) {
         Ok(()) => {}
@@ -443,6 +535,331 @@ mod tests {
             fs::read_to_string(per_mode_file(&paths, Mode::Rsg, PER_MODE_FILES[0])).unwrap(),
             r#"{"seed":""}"#
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What the per-mode files in `dir` say, in the order of `PER_MODE_FILES`.
+    fn contents(dir: &Path) -> [Option<String>; 3] {
+        PER_MODE_FILES.map(|rel| fs::read_to_string(dir.join(rel)).ok())
+    }
+
+    /// `<mode> <file>` in every per-mode file of a mode.
+    fn settings_of(mode: Mode) -> [Option<String>; 3] {
+        PER_MODE_FILES.map(|rel| Some(format!("{} {rel}", mode.id())))
+    }
+
+    /// The mode's game starts and quits: Atum writes a file that is missing, with its defaults.
+    fn play(game: &Path) {
+        for rel in PER_MODE_FILES {
+            if !game.join(rel).exists() {
+                write(&game.join(rel), "defaults");
+            }
+        }
+    }
+
+    /// RSG to SSG fails at one of the files, and the player goes back to RSG: it has all three
+    /// of its files, then and after the next two switches.
+    #[test]
+    fn a_failed_switch_loses_nothing_of_the_mode() {
+        for (broken, file) in PER_MODE_FILES.iter().enumerate() {
+            let root = temp(&format!("failed-switch-{broken}"));
+            let paths = Paths::new(&root);
+            let game = paths.instance(Mode::Rsg);
+            for (rel, text) in PER_MODE_FILES.iter().zip(settings_of(Mode::Rsg)) {
+                write(&game.join(rel), &text.unwrap());
+            }
+            switch_to(&paths, Mode::Rsg).unwrap();
+
+            // A folder in the way: this file can't be put aside, the ones before it can.
+            let in_the_way = mode_files(&paths, Mode::Rsg).join(file);
+            write(&in_the_way.join("x"), "");
+            assert!(switch_to(&paths, Mode::Ssg).is_err());
+            let moved = contents(&game).iter().filter(|c| c.is_none()).count();
+            assert_eq!(moved, broken, "the switch stopped at file {broken}");
+
+            switch_to(&paths, Mode::Rsg).unwrap();
+            let back = contents(&game);
+            play(&game);
+
+            fs::remove_dir_all(&in_the_way).unwrap();
+            switch_to(&paths, Mode::Ssg).unwrap();
+            assert_eq!(contents(&game), [None, None, None], "RSG's are aside");
+            for (rel, text) in PER_MODE_FILES.iter().zip(settings_of(Mode::Ssg)) {
+                write(&game.join(rel), &text.unwrap());
+            }
+            switch_to(&paths, Mode::Rsg).unwrap();
+            let later = contents(&game);
+            eprintln!("file {broken} failed; back in RSG: {back:?}; two switches later: {later:?}");
+            assert_eq!(back, settings_of(Mode::Rsg), "file {broken}");
+            assert_eq!(later, settings_of(Mode::Rsg), "file {broken}");
+            switch_to(&paths, Mode::Ssg).unwrap();
+            assert_eq!(contents(&game), settings_of(Mode::Ssg), "file {broken}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// RSG with `old` in atum.json, after a switch to SSG that failed at the second file: `old` is
+    /// aside. Returns atum.json's two places, in the game directory and aside.
+    fn cut_off_switch(paths: &Paths) -> (PathBuf, PathBuf) {
+        let game = paths.instance(Mode::Rsg);
+        write(&game.join(PER_MODE_FILES[0]), "old");
+        write(&game.join(PER_MODE_FILES[1]), "global");
+        switch_to(paths, Mode::Rsg).unwrap();
+        let (atum, kept) = fail_to_leave_rsg(paths);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "old");
+        (atum, kept)
+    }
+
+    /// A switch from RSG to SSG that fails at the second file, with atum.json aside by then.
+    fn fail_to_leave_rsg(paths: &Paths) -> (PathBuf, PathBuf) {
+        let game = paths.instance(Mode::Rsg);
+        let aside = mode_files(paths, Mode::Rsg);
+        let in_the_way = aside.join(PER_MODE_FILES[1]);
+        fs::create_dir_all(&in_the_way).unwrap();
+        assert!(switch_to(paths, Mode::Ssg).is_err());
+        fs::remove_dir(&in_the_way).unwrap();
+        let (atum, kept) = (game.join(PER_MODE_FILES[0]), aside.join(PER_MODE_FILES[0]));
+        assert!(!atum.exists() && kept.exists());
+        (atum, kept)
+    }
+
+    /// What the copies next to `kept` say that no switch reads, by name.
+    fn replaced(kept: &Path) -> Vec<(String, String)> {
+        let mut out: Vec<_> = fs::read_dir(kept.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_file())
+            .map(|e| (e.file_name().into_string().unwrap(), e.path()))
+            .filter(|(name, _)| name.starts_with("atum.json.replaced"))
+            .map(|(name, path)| (name, fs::read_to_string(path).unwrap()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn named(copies: &[(&str, &str)]) -> Vec<(String, String)> {
+        let own = |(name, text): &(&str, &str)| (name.to_string(), text.to_string());
+        copies.iter().map(own).collect()
+    }
+
+    /// Two failed switches, with settings saved after each: both older versions stay, and the
+    /// newest is the one in use.
+    #[test]
+    fn a_second_conflict_keeps_the_first_ones_copy() {
+        let root = temp("two-conflicts");
+        let paths = Paths::new(&root);
+        let (atum, kept) = cut_off_switch(&paths);
+        write(&atum, "newer");
+        switch_to(&paths, Mode::Rsg).unwrap();
+        fail_to_leave_rsg(&paths);
+        write(&atum, "newest");
+        switch_to(&paths, Mode::Rsg).unwrap();
+
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "newest");
+        assert!(!kept.exists());
+        let both = named(&[
+            ("atum.json.replaced", "old"),
+            ("atum.json.replaced-2", "newer"),
+        ]);
+        assert_eq!(replaced(&kept), both);
+        // Ordinary switches neither bring them back nor add to them.
+        for mode in [Mode::Ssg, Mode::Rsg, Mode::Fsg, Mode::Rsg] {
+            switch_to(&paths, mode).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "newest");
+        assert_eq!(replaced(&kept), both);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The player goes on to the other mode instead of back: the same conflict, met while the
+    /// newer settings go aside.
+    #[test]
+    fn leaving_the_mode_keeps_the_older_copy_too() {
+        let root = temp("leaving");
+        let paths = Paths::new(&root);
+        let (atum, kept) = cut_off_switch(&paths);
+        write(&atum, "new");
+        switch_to(&paths, Mode::Ssg).unwrap();
+        assert!(!atum.exists(), "RSG's settings in SSG");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "new");
+        assert_eq!(replaced(&kept), named(&[("atum.json.replaced", "old")]));
+        switch_to(&paths, Mode::Rsg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "new");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Names that are taken, by whatever, are passed over.
+    #[test]
+    fn a_replaced_copy_takes_no_ones_name() {
+        let root = temp("taken-names");
+        let paths = Paths::new(&root);
+        let (atum, kept) = cut_off_switch(&paths);
+        let name = |n: &str| kept.with_file_name(format!("atum.json.replaced{n}"));
+        write(&name(""), "the player's own");
+        write(&name("-2/notes.txt"), "in a folder");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("nowhere"), name("-3")).unwrap();
+        #[cfg(not(unix))]
+        write(&name("-3"), "one more");
+        write(&atum, "new");
+        switch_to(&paths, Mode::Rsg).unwrap();
+
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "new");
+        assert!(!kept.exists() && !root.join("nowhere").exists());
+        assert_eq!(fs::read_to_string(name("")).unwrap(), "the player's own");
+        let notes = fs::read_to_string(name("-2").join("notes.txt"));
+        assert_eq!(notes.unwrap(), "in a folder");
+        assert!(fs::symlink_metadata(name("-3")).is_ok());
+        assert_eq!(fs::read_to_string(name("-4")).unwrap(), "old");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The launcher dies between the two steps of a move, which leaves a file under both names.
+    /// The next switch finishes it, with every earlier copy still there and none made twice.
+    #[test]
+    fn a_move_cut_off_halfway_is_finished_later() {
+        let root = temp("halfway");
+        let paths = Paths::new(&root);
+        let (atum, kept) = cut_off_switch(&paths);
+        let copy = kept.with_file_name("atum.json.replaced");
+        write(&copy, "from before");
+
+        // Coming back: in place already, not yet gone from the mode's folder.
+        place(&kept, &atum).unwrap();
+        switch_to(&paths, Mode::Rsg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "old");
+        assert!(!kept.exists());
+        let before = ("atum.json.replaced", "from before");
+        assert_eq!(replaced(&kept), named(&[before]));
+
+        // Making way for newer settings: kept already, and then the next file fails as well.
+        fail_to_leave_rsg(&paths);
+        write(&atum, "new");
+        place(&kept, &kept.with_file_name("atum.json.replaced-2")).unwrap();
+        let global = paths.instance(Mode::Rsg).join(PER_MODE_FILES[1]);
+        let text = fs::read_to_string(&global).unwrap();
+        fs::remove_file(&global).unwrap();
+        write(
+            &mode_files(&paths, Mode::Rsg).join(PER_MODE_FILES[1]),
+            &text,
+        );
+        fs::create_dir(&global).unwrap();
+        for _ in 0..3 {
+            assert!(switch_to(&paths, Mode::Rsg).is_err());
+            assert_eq!(fs::read_to_string(&atum).unwrap(), "new");
+        }
+        fs::remove_dir(&global).unwrap();
+        switch_to(&paths, Mode::Rsg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&global).unwrap(), text);
+        assert!(!kept.exists());
+        assert_eq!(
+            replaced(&kept),
+            named(&[before, ("atum.json.replaced-2", "old")])
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Settings written after a failed switch are the newer ones: they stay, and the older copy
+    /// doesn't come back, not even once the player deletes them.
+    #[test]
+    fn a_replaced_copy_never_comes_back() {
+        let root = temp("replaced");
+        let paths = Paths::new(&root);
+        let (atum, kept) = cut_off_switch(&paths);
+        write(&atum, "new");
+        switch_to(&paths, Mode::Rsg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "new");
+        assert!(!kept.exists());
+        // Still there for the player, under a name no switch uses.
+        let replaced = kept.with_file_name("atum.json.replaced");
+        assert_eq!(fs::read_to_string(&replaced).unwrap(), "old");
+
+        fs::remove_file(&atum).unwrap();
+        for mode in [Mode::Rsg, Mode::Ssg, Mode::Rsg, Mode::Fsg, Mode::Rsg] {
+            switch_to(&paths, mode).unwrap();
+            assert!(!atum.exists(), "the old copy is back in {}", mode.id());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The same when the switch died after RSG's files went aside, while SSG's came in.
+    #[test]
+    fn a_retry_keeps_what_was_written_since() {
+        let root = temp("retry");
+        let paths = Paths::new(&root);
+        let atum = paths.instance(Mode::Rsg).join(PER_MODE_FILES[0]);
+        write(&atum, "rsg");
+        switch_to(&paths, Mode::Rsg).unwrap();
+        write(
+            &mode_files(&paths, Mode::Ssg).join(PER_MODE_FILES[0]),
+            "ssg old",
+        );
+        stash_file(
+            &atum,
+            &mode_files(&paths, Mode::Rsg).join(PER_MODE_FILES[0]),
+        )
+        .unwrap();
+        let mut state = load(&paths);
+        (state.current, state.switching_to) = (None, Some(Mode::Ssg));
+        save(&paths, &state).unwrap();
+
+        write(&atum, "ssg new");
+        switch_to(&paths, Mode::Ssg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "ssg new");
+        switch_to(&paths, Mode::Rsg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "rsg");
+        switch_to(&paths, Mode::Ssg).unwrap();
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "ssg new");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    thread_local! {
+        /// Runs once on this thread, right before a file is put in place.
+        static BEFORE_PLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_place() {
+        if let Some(run) = BEFORE_PLACE.take() {
+            run();
+        }
+    }
+
+    /// Settings saved after every check, right before the older copy would come back, still win.
+    #[test]
+    fn a_save_during_the_switch_is_never_replaced() {
+        let root = temp("save-race");
+        let paths = Paths::new(&root);
+        let (atum, kept) = cut_off_switch(&paths);
+        let to = atum.clone();
+        BEFORE_PLACE.set(Some(Box::new(move || {
+            assert!(!to.exists());
+            write(&to, "new");
+        })));
+        switch_to(&paths, Mode::Rsg).unwrap();
+        assert!(BEFORE_PLACE.take().is_none(), "the save didn't run");
+        assert_eq!(fs::read_to_string(&atum).unwrap(), "new");
+        assert!(!kept.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Both ways to put a file in place leave one that is there alone.
+    #[test]
+    fn placing_never_replaces() {
+        let root = temp("place");
+        let (from, to) = (root.join("from"), root.join("to"));
+        write(&from, "old");
+        for put in [place, copy_new] {
+            put(&from, &to).unwrap();
+            assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+            fs::remove_file(&to).unwrap();
+            write(&to, "new");
+            let err = put(&from, &to).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+            fs::remove_file(&to).unwrap();
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

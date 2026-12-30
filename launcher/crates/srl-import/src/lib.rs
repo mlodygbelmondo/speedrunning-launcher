@@ -19,7 +19,7 @@
 //!   bindings both versions have, mouse sensitivity and FOV, merged into its options.txt
 //!   (`options.rs`).
 //! - **Safety** (`apply.rs`): the source is only read, links in it are never followed, oversized
-//!   files are left out, and whatever an instance had is moved to `import-backup-<unix time>/`
+//!   files are left out, and whatever an instance had is copied to `import-backup-<unix time>/`
 //!   inside it before it is replaced. Worlds that exist already are kept, and so are the files a
 //!   target keeps for itself (`Target::keeping`: the shared 1.16.1 instance's Atum settings).
 //! - Shared on purpose, so not imported: Toolscreen's settings (`%USERPROFILE%\.config\

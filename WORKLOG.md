@@ -257,6 +257,13 @@ Potem:
 
 ## Dziennik
 
+### 2026-12-30
+
+- **Świeża instalacja znowu działa** (`srl-mods/src/meta.rs`): 4 grudnia autorzy listy przenieśli
+  `legal-builds.csv` z repozytorium `legal-mods` do `legal-builds`, a stary adres zwraca 404. Bez kopii w cache
+  instalacja każdego trybu kończyła się błędem, także w wydanej 0.3.0. Launchery z kopią działały dalej, ale na
+  starej liście. Kolumny są te same. Test `live` na nowym adresie: RSG 22 pliki, Ranked 23, sumy zgodne.
+
 ### 2026-12-29
 
 - **Nieudana zmiana trybu nie gubi ustawień Atum** (`srl-core/src/shared.rs`): gdy RSG → SSG zawiodło na drugim

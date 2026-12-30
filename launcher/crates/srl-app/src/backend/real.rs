@@ -174,7 +174,8 @@ impl RealBackend {
                 rt.block_on(async {
                     let _ = stop_rx.await;
                 });
-                // Installs in flight stop here; their `.part` files are cleaned up next time.
+                // Installs in flight stop here; the next launcher removes their unfinished files
+                // (`Downloader::with_parts_in`).
                 rt.shutdown_timeout(Duration::from_secs(1));
             })?;
         let rt = handle_rx.recv()??;

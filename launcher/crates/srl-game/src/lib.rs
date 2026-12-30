@@ -82,7 +82,7 @@ pub use launch::{
 };
 pub use profile::{ModeProfile, Target, profile};
 pub use rules::Platform;
-pub use stop::QuitRequest;
+pub use stop::{ProcessId, QuitRequest};
 
 use crate::{
     meta::MetaCache,

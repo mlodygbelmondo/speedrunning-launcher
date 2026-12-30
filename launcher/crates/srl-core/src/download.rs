@@ -15,9 +15,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use serde::de::DeserializeOwned;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::OnceCell};
 
-use crate::{Progress, ProgressFn, Stage, USER_AGENT, Unit};
+use crate::{Progress, ProgressFn, Stage, USER_AGENT, Unit, parts::Parts};
 
 /// Expected hash of a file, lower-case hex.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +68,14 @@ pub struct Downloader {
     client: reqwest::Client,
     /// Files fetched at the same time by `download_all`.
     concurrency: usize,
+    parts: Option<Arc<PartsIn>>,
+}
+
+/// The directory for unfinished files, opened by the first download that needs it. `None` in the
+/// cell: it can't be used, so the files go next to their destination.
+struct PartsIn {
+    root: PathBuf,
+    parts: OnceCell<Option<Parts>>,
 }
 
 impl Downloader {
@@ -80,7 +88,43 @@ impl Downloader {
         Ok(Self {
             client,
             concurrency: 16,
+            parts: None,
         })
+    }
+
+    /// Like [`Downloader::new`], but unfinished files go into a directory of this process's own
+    /// under `root` ([`crate::Paths::downloads`]). What a launcher that was killed left there is
+    /// removed by the first download of the next one; next to their destination no one could tell
+    /// such files from those of a launcher that still runs.
+    pub fn with_parts_in(root: PathBuf) -> Result<Self> {
+        let parts = OnceCell::new();
+        Ok(Self {
+            parts: Some(Arc::new(PartsIn { root, parts })),
+            ..Self::new()?
+        })
+    }
+
+    /// A new path for an unfinished file of `dest`. While `self` lives, no other launcher removes
+    /// a file there.
+    async fn part_path(&self, dest: &Path) -> PathBuf {
+        let Some(own) = &self.parts else {
+            return part_path(dest);
+        };
+        let open = || async {
+            let root = own.root.clone();
+            let opened = tokio::task::spawn_blocking(move || Parts::open(&root)).await;
+            opened.ok().and_then(std::io::Result::ok)
+        };
+        if let Some(parts) = own.parts.get_or_init(open).await {
+            let part = parts.next();
+            // Gone if the player emptied the data directory meanwhile.
+            if let Some(dir) = part.parent()
+                && tokio::fs::try_exists(dir).await.unwrap_or(false)
+            {
+                return part;
+            }
+        }
+        part_path(dest)
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -121,8 +165,8 @@ impl Downloader {
     }
 
     /// Downloads one file unless `dest` already has the expected hash. Writes to a unique
-    /// temporary file in the destination directory, verifies size and hash, then renames, so
-    /// concurrent or cancelled downloads never collide or leave a broken file behind.
+    /// temporary file, verifies size and hash, then moves it into place, so concurrent or
+    /// cancelled downloads never collide or leave a broken file behind.
     pub async fn download(&self, d: &Download) -> Result<()> {
         if matches_hash(&d.dest, &d.hash).await? {
             return Ok(());
@@ -131,7 +175,7 @@ impl Downloader {
             tokio::fs::create_dir_all(dir).await?;
         }
         retry(|| async {
-            let part = part_path(&d.dest);
+            let part = self.part_path(&d.dest).await;
             let mut guard = PartGuard(Some(part.clone()));
             let result: Result<()> = async {
                 let resp = self.client.get(&d.url).send().await?.error_for_status()?;
@@ -180,7 +224,7 @@ impl Downloader {
                     }
                     .into());
                 }
-                tokio::fs::rename(&part, &d.dest).await?;
+                publish(&part, &d.dest).await?;
                 Ok(())
             }
             .await;
@@ -294,6 +338,24 @@ impl Drop for PartGuard {
     }
 }
 
+/// Moves a finished file into place in one step. If the player keeps the destination on another
+/// drive (a linked directory), it is copied next to it first.
+async fn publish(part: &Path, dest: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(part, dest).await {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let near = part_path(dest);
+            let mut guard = PartGuard(Some(near.clone()));
+            tokio::fs::copy(part, &near).await?;
+            tokio::fs::rename(&near, dest).await?;
+            guard.disarm();
+            let _ = tokio::fs::remove_file(part).await;
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+/// A unique file next to `dest`.
 fn part_path(dest: &Path) -> PathBuf {
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
@@ -352,6 +414,56 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.parent(), dest.parent());
         assert_eq!(b.parent(), dest.parent());
+    }
+
+    /// `/dev/shm` is a file system of its own on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_destination_on_another_drive_gets_a_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let name = format!("srl-core-drive-{}", std::process::id());
+        let (here, there) = (std::env::temp_dir(), Path::new("/dev/shm"));
+        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        if dev(there).is_none() || dev(there) == dev(&here) {
+            eprintln!("skipped: no second file system");
+            return;
+        }
+        let (here, there) = (here.join(&name), there.join(&name));
+        for dir in [&here, &there] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let (part, dest) = (here.join("0.part"), there.join("client.jar"));
+        std::fs::write(&part, "new").unwrap();
+        std::fs::write(&dest, "old").unwrap();
+        publish(&part, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        for (dir, left) in [(&here, 0), (&there, 1)] {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), left);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Without a usable directory of its own, a launcher downloads as `Downloader::new` does.
+    #[tokio::test]
+    async fn parts_go_next_to_the_destination_without_a_directory() {
+        let dir = std::env::temp_dir().join(format!("srl-core-no-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (root, dest) = (dir.join("downloads"), dir.join("client.jar"));
+
+        std::fs::write(&root, "a file").unwrap();
+        let dl = Downloader::with_parts_in(root.clone()).unwrap();
+        assert_eq!(dl.part_path(&dest).await.parent(), Some(dir.as_path()));
+        std::fs::remove_file(&root).unwrap();
+
+        let dl = Downloader::with_parts_in(root.clone()).unwrap();
+        let part = dl.part_path(&dest).await;
+        assert!(part.starts_with(&root));
+        std::fs::remove_dir(part.parent().unwrap()).unwrap();
+        assert_eq!(dl.part_path(&dest).await.parent(), Some(dir.as_path()));
+        drop(dl);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

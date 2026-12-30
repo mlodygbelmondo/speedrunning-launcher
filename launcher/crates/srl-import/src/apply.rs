@@ -1,11 +1,11 @@
 //! Copying a source into the launcher's instances. The source is only read. In each instance a
-//! file that would change is first moved into `import-backup-<unix time>/` (same relative path),
+//! file that would change is first copied into `import-backup-<unix time>/` (same relative path),
 //! so nothing of the instance is lost; a world that exists already is left alone. Links in the
 //! source are never followed, files over a sane size are left out, and every file is written to
 //! a temporary name first, so a failure never leaves half a file.
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -492,7 +492,8 @@ pub fn import(
                     picks.push(Pick::ResourcePacks);
                 }
                 if !picks.is_empty() {
-                    let path = target.dir.join("options.txt");
+                    let rel = Path::new("options.txt");
+                    let path = writer.destination(rel)?;
                     let old_text = read_text(&path);
                     let old = old_text.as_deref().map(Options::parse);
                     let seed: Vec<(&str, &str)> = target
@@ -501,12 +502,12 @@ pub fn import(
                         .map(|(k, v)| (k.as_str(), v.as_str()))
                         .collect();
                     let (merged, taken) = options::merge(old.as_ref(), src, &picks, &seed);
-                    tr.settings = taken;
                     let text = merged.render();
                     if old_text.as_deref() != Some(text.as_str()) {
-                        writer.put_bytes(Path::new("options.txt"), text.as_bytes())?;
+                        writer.put_temp(rel, &path, |f| f.write_all(text.as_bytes()))?;
                         tr.files += 1;
                     }
+                    tr.settings = taken;
                 }
             }
             done += 1;
@@ -522,7 +523,7 @@ pub fn import(
                 progress(done, total);
             }
             for (name, entries, dirs) in &files.worlds {
-                let dest = target.dir.join("saves").join(name);
+                let dest = writer.destination(&Path::new("saves").join(name))?;
                 if fs::symlink_metadata(&dest).is_ok() {
                     tr.worlds_kept += 1;
                 } else {
@@ -542,7 +543,7 @@ pub fn import(
     report
 }
 
-/// Writes into one instance, moving what it replaces into the backup folder.
+/// Writes into one instance, backing up each file before replacing it.
 struct Writer<'a> {
     dir: &'a Path,
     backup_name: String,
@@ -550,71 +551,89 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn backup_dir(&mut self) -> io::Result<PathBuf> {
+    /// A link in the destination's parents could send a write back into the source.
+    fn destination(&self, rel: &Path) -> io::Result<PathBuf> {
+        let mut path = self.dir.to_path_buf();
+        for part in rel {
+            if is_link(&path) {
+                return Err(io::Error::other(format!(
+                    "{} is a link in the instance",
+                    path.display()
+                )));
+            }
+            path.push(part);
+        }
+        Ok(path)
+    }
+
+    fn backup_dir(&self) -> io::Result<PathBuf> {
         if let Some(b) = &self.backup {
             return Ok(b.clone());
         }
         // Two imports in the same second get their own folders.
-        let mut dir = self.dir.join(&self.backup_name);
-        let mut n = 2;
-        while fs::symlink_metadata(&dir).is_ok() {
-            dir = self.dir.join(format!("{}-{n}", self.backup_name));
-            n += 1;
-        }
-        fs::create_dir_all(&dir)?;
-        self.backup = Some(dir.clone());
+        let (dir, ()) = create_unique(self.dir.join(&self.backup_name), |p| fs::create_dir(p))?;
         Ok(dir)
     }
 
-    /// Moves the instance's `rel` into the backup folder, if it exists. Returns the backup path
-    /// when a file was moved so a failed rename can put it back.
-    fn save_old(&mut self, rel: &Path) -> io::Result<Option<PathBuf>> {
+    /// Keep the original in place until the replacement is ready. A retry after interruption
+    /// must still merge the instance's own settings, even if the backup already exists.
+    fn save_old(&mut self, rel: &Path) -> io::Result<()> {
         let path = self.dir.join(rel);
-        if fs::symlink_metadata(&path).is_err() {
-            return Ok(None);
-        }
-        let to = self.backup_dir()?.join(rel);
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::rename(&path, &to).is_err() {
-            fs::copy(&path, &to)?;
-            fs::remove_file(&path)?;
-        }
-        Ok(Some(to))
-    }
-
-    fn commit_temp(&mut self, rel: &Path, tmp: &Path, dest: &Path) -> io::Result<()> {
-        let backed_up = match self.save_old(rel) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = fs::remove_file(tmp);
-                return Err(e);
-            }
+        let old = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
-        if let Err(e) = fs::rename(tmp, dest) {
-            let _ = fs::remove_file(tmp);
-            if let Some(backup_path) = backed_up {
-                let _ = fs::rename(&backup_path, dest).or_else(|_| {
-                    fs::copy(&backup_path, dest).and_then(|_| fs::remove_file(&backup_path))
-                });
-            }
-            return Err(e);
+        if !old.is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file in the instance",
+                rel.display()
+            )));
         }
-        Ok(())
+        let dir = self.backup_dir()?;
+        let to = dir.join(rel);
+        let result = Self::write_atomic(&to, |file| {
+            io::copy(&mut fs::File::open(path)?, file)?;
+            file.set_permissions(old.permissions())
+        });
+        if result.is_ok() {
+            self.backup = Some(dir);
+        } else if self.backup.is_none() {
+            // The first backup failed. Only remove empty directories under our fresh root.
+            for parent in to.ancestors().skip(1).take_while(|p| p.starts_with(&dir)) {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        result
     }
 
-    fn put_bytes(&mut self, rel: &Path, bytes: &[u8]) -> io::Result<()> {
-        let path = self.dir.join(rel);
+    fn put_temp(
+        &mut self,
+        rel: &Path,
+        path: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Self::write_atomic(path, |file| {
+            write(file)?;
+            self.save_old(rel)
+        })
+    }
+
+    fn write_atomic(
+        path: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = tmp_name(&path);
-        if let Err(e) = fs::write(&tmp, bytes) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+        let (tmp, mut file) = create_unique(tmp_name(path), |p| fs::File::create_new(p))?;
+        let result = write(&mut file);
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
         }
-        self.commit_temp(rel, &tmp, &path)
+        result
     }
 
     /// Copies the source's `rel` over the instance's. False when they are already the same.
@@ -625,7 +644,7 @@ impl Writer<'_> {
         if !m.is_file() {
             return Ok(false);
         }
-        let dest = self.dir.join(rel);
+        let dest = self.destination(rel)?;
         if let Ok(old) = fs::symlink_metadata(&dest) {
             if old.is_dir() {
                 return Err(io::Error::other(format!(
@@ -637,15 +656,10 @@ impl Writer<'_> {
                 return Ok(false);
             }
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = tmp_name(&dest);
-        if let Err(e) = fs::copy(&src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        self.commit_temp(rel, &tmp, &dest)?;
+        self.put_temp(rel, &dest, |file| {
+            io::copy(&mut fs::File::open(src)?, file)?;
+            file.set_permissions(m.permissions())
+        })?;
         Ok(true)
     }
 
@@ -659,8 +673,9 @@ impl Writer<'_> {
     ) -> io::Result<u32> {
         let saves = self.dir.join("saves");
         fs::create_dir_all(&saves)?;
-        let staging = saves.join(format!(".{name}.srl-import"));
-        let _ = fs::remove_dir_all(&staging);
+        let (staging, ()) = create_unique(saves.join(format!(".{name}.srl-import")), |p| {
+            fs::create_dir(p)
+        })?;
         let world = Path::new("saves").join(name);
         let inside = |rel: &Path| rel.strip_prefix(&world).map(|r| staging.join(r));
         let copy = || -> io::Result<u32> {
@@ -688,6 +703,26 @@ impl Writer<'_> {
             let _ = fs::remove_dir_all(&staging);
         }
         result
+    }
+}
+
+/// Claim a fresh name atomically. An occupied name may belong to the player or another import.
+fn create_unique<T>(
+    base: PathBuf,
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    let mut path = base.clone();
+    let mut n = 2;
+    loop {
+        match create(&path) {
+            Ok(item) => return Ok((path, item)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                path = base.clone();
+                path.as_mut_os_string().push(format!("-{n}"));
+                n += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -725,4 +760,87 @@ fn read_full(f: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPTIONS: &[u8] = b"version:2567\nfov:0.2\n";
+
+    fn fixture() -> (PathBuf, Source) {
+        let (root, ()) = create_unique(std::env::temp_dir().join("srl-options"), |p| {
+            fs::create_dir(p)
+        })
+        .unwrap();
+        let game = root.join("source");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("options.txt"), OPTIONS).unwrap();
+        (root, crate::inspect(&game).pop().unwrap())
+    }
+
+    #[test]
+    fn interrupted_backup_keeps_local_options_for_retry() {
+        let (root, src) = fixture();
+        let rel = Path::new("options.txt");
+        let profile = root.join("profile");
+        fs::create_dir(&profile).unwrap();
+        let old = b"version:2567\nfov:0.8\nchatScale:0.5\n";
+        let merged = b"version:2567\nfov:0.2\nchatScale:0.5\n";
+        let path = profile.join(rel);
+        fs::write(&path, old).unwrap();
+        let tmp = tmp_name(&path);
+        fs::write(&tmp, merged).unwrap();
+
+        // Stop after saving the original, before publishing the staged settings.
+        let mut writer = Writer {
+            dir: &profile,
+            backup_name: "import-backup-7".into(),
+            backup: None,
+        };
+        writer.save_old(rel).unwrap();
+        let backup = writer.backup.unwrap().join(rel);
+        assert_eq!(fs::read(&path).unwrap(), old);
+
+        // An in-place edit after interruption must not also change the first backup.
+        let edited = b"version:2567\nfov:0.6\nchatScale:0.7\n";
+        fs::write(&path, edited).unwrap();
+        let target = Target::new("profile", &profile, "1.16.1");
+        let report = import(&src, Choice::default(), &[target], 7, &mut |_, _| {});
+        let retry = &report.targets[0];
+        assert!(retry.error.is_none());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"version:2567\nfov:0.2\nchatScale:0.7\n"
+        );
+        assert_eq!(
+            fs::read(retry.backup.as_ref().unwrap().join(rel)).unwrap(),
+            edited
+        );
+        assert_eq!(fs::read(&backup).unwrap(), old);
+        assert_eq!(fs::read(tmp).unwrap(), merged);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_options_write_counts_no_settings_and_other_profiles_continue() {
+        let (root, src) = fixture();
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"mine").unwrap();
+        let new = root.join("new");
+        let targets = [
+            Target::new("blocked", &blocked, "1.16.1"),
+            Target::new("new", &new, "1.16.1"),
+        ];
+        let report = import(&src, Choice::default(), &targets, 7, &mut |_, _| {});
+        let failed = &report.targets[0];
+        assert!(failed.error.is_some());
+        assert_eq!((failed.files, failed.settings), (0, 0));
+        assert_eq!(fs::read(blocked).unwrap(), b"mine");
+        let ok = &report.targets[1];
+        assert!(ok.error.is_none());
+        assert_eq!((ok.files, ok.settings), (1, 1));
+        assert_eq!(fs::read(new.join("options.txt")).unwrap(), OPTIONS);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

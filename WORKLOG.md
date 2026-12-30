@@ -257,6 +257,58 @@ Potem:
 
 ## Dziennik
 
+### 2026-12-29
+
+- **Nieudana zmiana trybu nie gubi ustawień Atum** (`srl-core/src/shared.rs`): gdy RSG → SSG zawiodło na drugim
+  z trzech plików, pierwszy (`atum.json`) zostawał w `.srl-modes/rsg/`, a powrót do RSG go nie przywracał. Gra
+  tworzyła domyślny, a następna zmiana trybu nadpisywała nim ustawienia gracza. Teraz powrót do trybu przywraca
+  pliki, których brakuje w katalogu gry. Test przechodzi po kolei błąd na każdym z trzech plików, powrót i trzy
+  kolejne zmiany. Nie odzyskuje ustawień nadpisanych przez wcześniejsze wersje.
+- **Starsza kopia ustawień Atum już nie wraca:** plik zapisany w katalogu gry po nieudanej zmianie jest nowszy,
+  więc zostaje, a kopia trybu dostaje nazwę `<plik>.replaced`, której żadna zmiana nie czyta. Przenoszenie do
+  katalogu gry nigdy nie zastępuje pliku (twarde dowiązanie, a bez niego utworzenie tylko nowego pliku), więc
+  zapis w trakcie zmiany też wygrywa. Testy wymuszają tę kolejność.
+- **Test przerwanej instalacji** (`srl-core/tests/interrupted_download.rs`): zabija prawdziwy proces w połowie
+  pobierania z lokalnego serwera. Następna instalacja pobiera plik w całości, od pierwszego bajtu (wznawiania
+  w środku pliku nie ma), a połówka nigdy nie trafia na miejsce. Sprzątanie osieroconych plików `.part` po samej
+  nazwie i blokadzie wycofane: potrafiło skasować plik trwającego pobierania i pliki innych wersji.
+- **Resztki po zabitym launcherze znikają bezpiecznie** (`srl-core/src/parts.rs`): każdy proces launchera pobiera do
+  własnego katalogu `downloads/<id>/` i do końca życia trzyma blokadę `downloads/<id>.lock`, a gotowy plik
+  przenosi na miejsce. Pierwsze pobieranie następnego launchera usuwa katalogi, których blokadę da się przejąć
+  i których plik blokady ma nasz podpis; niczego poza nimi nie ogląda. Bez blokad na danym dysku pobiera jak
+  dotąd, obok celu. Nie sprząta plików `.part` zostawionych przez wersję 0.3.0 i starsze.
+
+- **Launcher po ponownym uruchomieniu poznaje grę, której waywall już nie ma** (`srl-game`: `stop.rs`, `launch.rs`;
+  `srl-app`: `pipeline.rs`):
+  - `logs/<id>.pid` wskazywał tylko waywalla. Gdy waywall padł, a launcher został zamknięty i otwarty w trakcie gry,
+    nowe Graj ruszało w folderze gry, która jeszcze działała.
+  - Gdy gra dojdzie do ekranu tytułowego (albo minie limit czekania na niego), launcher dopisuje do tego pliku proces
+    samej gry: PID i czas startu z `/proc/<pid>/stat`, bez linii poleceń, bo jest w niej token. Następna sesja
+    uznaje grę za trwającą tylko wtedy, gdy zgadza się PID, czas startu i folder gry. Proces pomocniczy ani inny
+    proces, który dostał ten sam PID, nie przejdzie.
+  - Pliki bez tego wpisu (starsza wersja, start bez ekranu tytułowego, Windows, macOS) działają jak dotąd.
+  - Test na skryptach: `a_game_its_wrapper_left_is_known_after_a_restart`.
+  - Zostaje: gdy waywall padnie i launcher zostanie zamknięty, zanim gra dojdzie do ekranu tytułowego, następna sesja
+    jej nie rozpozna.
+
+- **Gra w waywallu trwa, aż sama się skończy** (`srl-game`: `stop.rs`, `launch.rs`):
+  - Linia poleceń `waywall wrap -- java … --gameDir …` też zawiera `--gameDir`, więc launcher brał waywalla za grę
+    i przy Zatrzymaj wysyłał SIGTERM do obu procesów. waywall obsługuje tylko SIGINT (`waywall/main.c`, 3a52ddc),
+    więc ginął od razu, a gra zapisywała świat już bez niego. Launcher uznawał to za koniec gry: pokazywał Gotowe
+    i pozwalał na następne Graj w folderze gry, która jeszcze działała. Teraz SIGTERM dostaje tylko gra,
+    a waywall kończy się sam po niej.
+  - Grą jest tylko proces z tego startu, którego linia poleceń jest dokładnie końcem komendy startu. Samo
+    `--gameDir` nie wystarcza: proces pomocniczy gry z innym albo tym samym folderem nie dostaje SIGTERM i nie
+    trzyma instancji zajętej.
+  - Gdy waywall skończy się pierwszy (np. padnie), gra dalej liczy się jako trwająca, także ta przejęta
+    z poprzedniej sesji. Launcher znajduje ją po grupie procesów, a Zatrzymaj i zabicie trafiają tylko w nią.
+  - Testy na skryptach zamiast Javy i waywalla, w folderach ze spacjami: `srl-game/tests/lifecycle.rs` (z liczbą
+    sygnałów, które dotarły do gry) i stany `Core::launch` w `srl-app` (plik PID i odmowa drugiego Graj w trakcie
+    zapisu).
+  - Test zabijania gry po końcu waywalla czekał za krótko i na obciążonym procesorze czasem padał: zabicie, zanim
+    launcher zauważy koniec waywalla, obejmuje całą grupę procesów, także pomocnika. Test czeka teraz na ten moment.
+  - Zostaje: prawdziwy waywall z prawdziwą grą nie był sprawdzony (potrzebna sesja Wayland).
+
 ### 2026-11-21
 
 - **Pełny audyt kodu (swarm, 10 crate'ów + CI + dokumentacja) i poprawki:**

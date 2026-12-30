@@ -451,6 +451,111 @@ fn imports_everything_into_1_16_1_and_keys_into_draftout() {
 }
 
 #[test]
+fn occupied_temporary_files_survive_import_and_reimport() {
+    let t = Tmp::new("occupied");
+    let game = t.0.join("Źródło gry");
+    let dest = t.0.join("Moja instancja");
+    let config = "config/mój plik.json";
+    let old = "version:2567\nfov:0.75\n";
+    write(&game.join("options.txt"), "version:2567\nfov:0.25\n");
+    write(&game.join(config), "new");
+    write(&dest.join("options.txt"), old);
+    // Truncating this name would change the original before it could be backed up.
+    let link = dest.join("options.txt.srl-import-part");
+    fs::hard_link(dest.join("options.txt"), &link).unwrap();
+    let other = dest.join(format!("{config}.srl-import-part"));
+    write(&other, "mine");
+
+    let src = source(&game, "1.16.1");
+    let into = [Target::new("x", &dest, "1.16.1")];
+    let run = || import(&src, Choice::default(), &into, 7, &mut |_, _| {});
+    let first = run();
+    assert!(first.targets[0].error.is_none());
+    assert_eq!(first.files(), 2);
+    let backup = first.targets[0].backup.as_ref().unwrap();
+    assert_eq!(fs::read_to_string(backup.join("options.txt")).unwrap(), old);
+    assert_eq!(fs::read_to_string(&link).unwrap(), old);
+    assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+    let unchanged = run();
+    assert!(unchanged.targets[0].error.is_none() && unchanged.targets[0].backup.is_none());
+    assert_eq!(unchanged.files(), 0);
+
+    // Explicitly importing again should replace a new edit, with its own backup.
+    write(&dest.join(config), "edit");
+    let again = run();
+    assert!(again.targets[0].error.is_none());
+    assert_eq!(again.files(), 1);
+    let next = again.targets[0].backup.as_ref().unwrap();
+    assert_ne!(next, backup);
+    assert_eq!(fs::read_to_string(next.join(config)).unwrap(), "edit");
+    assert_eq!(fs::read_to_string(dest.join(config)).unwrap(), "new");
+    assert_eq!(fs::read_to_string(other).unwrap(), "mine");
+}
+
+#[test]
+fn interrupted_world_and_retry_leave_an_occupied_staging_folder_alone() {
+    let t = Tmp::new("world-retry");
+    let game = t.0.join("src");
+    let dest = t.0.join("dest");
+    let world = "saves/Nowy Świat";
+    let region = game.join(world).join("region/r.0.0.mca");
+    write(&game.join(world).join("level.dat"), "level");
+    write(&region, "region");
+    let other = dest.join("saves/.Nowy Świat.srl-import/notes");
+    write(&other, "mine");
+    let before = snapshot(&dest);
+    let src = source(&game, "1.16.1");
+    let into = [Target::new("x", &dest, "1.16.1")];
+    let choice = Choice {
+        worlds: true,
+        ..Choice::default()
+    };
+    // Lose the second file after the scan, so the first one has already been staged on error.
+    let failed = import(&src, choice, &into, 7, &mut |done, _| {
+        if done == 1 {
+            fs::remove_file(&region).unwrap();
+        }
+    });
+    assert!(failed.targets[0].error.is_some());
+    assert!(!dest.join(world).exists());
+    assert_eq!(snapshot(&dest), before);
+    write(&region, "region");
+    let retry = import(&src, choice, &into, 7, &mut |_, _| {});
+    assert!(retry.targets[0].error.is_none());
+    assert_eq!(retry.files(), 2);
+    assert!(dest.join(world).join("region/r.0.0.mca").is_file());
+    assert_eq!(fs::read_to_string(other).unwrap(), "mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn target_directory_links_cannot_redirect_writes_into_the_source() {
+    use std::os::unix::fs::symlink;
+    let t = Tmp::new("target-links");
+    let game = t.0.join("src");
+    let dest = t.0.join("dest");
+    write(&game.join("config/mod/settings"), "new");
+    write(&game.join("saves/World/level.dat"), "level");
+    write(&game.join("other/settings"), "mine");
+    fs::create_dir_all(dest.join("config")).unwrap();
+    let before = snapshot(&game);
+    let src = source(&game, "1.16.1");
+    let into = [Target::new("x", &dest, "1.16.1")];
+    for (path, worlds) in [("config/mod", false), ("saves", true)] {
+        symlink(game.join("other"), dest.join(path)).unwrap();
+        let choice = Choice {
+            worlds,
+            mod_settings: !worlds,
+            ..Choice::default()
+        };
+        let report = import(&src, choice, &into, 7, &mut |_, _| {});
+        assert_eq!(snapshot(&game), before, "{path}");
+        assert!(report.targets[0].error.is_some());
+        assert_eq!(report.files(), 0);
+    }
+}
+
+#[test]
 fn a_new_draftout_instance_still_gets_onboard_accessibility_off() {
     let t = Tmp::new("draftout-new");
     let game = t.0.join("src");

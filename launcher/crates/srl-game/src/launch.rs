@@ -17,6 +17,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -29,7 +30,7 @@ use crate::{
     Installed,
     rules::{Features, Platform, rules_allow},
     schema::Argument,
-    stop::QuitRequest,
+    stop::{ProcessId, QuitRequest},
     util::utf8,
 };
 
@@ -433,19 +434,51 @@ pub struct GameExit {
 }
 
 /// A running (or finished) game. Cheap to clone: every clone watches the same process. The game
-/// is not tied to this handle: dropping every clone leaves it running.
+/// is not tied to this handle: dropping every clone leaves it running. Started through a wrapper
+/// (waywall), it runs until the game itself has ended, even if the wrapper goes first.
 #[derive(Clone, Debug)]
 pub struct GameProcess {
     pid: u32,
+    launched: Launched,
     instance: Instance,
     log_path: PathBuf,
     exit: watch::Receiver<Option<GameExit>>,
     kill: mpsc::UnboundedSender<()>,
 }
 
+/// The program and arguments a game was started with, to tell its process from others
+/// ([`crate::stop::game_pids`]). They have the access token in them, so `Debug` shows nothing.
+#[derive(Clone)]
+struct Launched(Arc<[String]>);
+
+impl std::fmt::Debug for Launched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Launched")
+    }
+}
+
+impl Launched {
+    /// [`crate::stop::outlives`], off the async threads (it reads `/proc`).
+    async fn outlives(&self, root: u32) -> bool {
+        let launched = self.0.clone();
+        tokio::task::spawn_blocking(move || crate::stop::outlives(root, &launched))
+            .await
+            .unwrap_or(false)
+    }
+}
+
 impl GameProcess {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The game's own process ([`crate::stop::game_id`]); [`GameProcess::pid`] is the wrapper's
+    /// when it has one. `None` when it isn't there or the platform has no `/proc`.
+    pub async fn game_id(&self) -> Option<ProcessId> {
+        let (root, launched) = (self.pid, self.launched.0.clone());
+        tokio::task::spawn_blocking(move || crate::stop::game_id(root, &launched))
+            .await
+            .ok()?
     }
 
     /// The mode (or the practice instance) this game runs.
@@ -513,7 +546,8 @@ impl GameProcess {
             };
         }
         let pid = self.pid;
-        let targets = tokio::task::spawn_blocking(move || crate::stop::game_pids(pid))
+        let launched = self.launched.0.clone();
+        let targets = tokio::task::spawn_blocking(move || crate::stop::game_pids(pid, &launched))
             .await
             .unwrap_or_else(|_| vec![pid]);
         let request = tokio::task::spawn_blocking({
@@ -642,6 +676,9 @@ pub async fn spawn(
         .spawn()
         .with_context(|| format!("starting {}", cmd.program.display()))?;
     let pid = child.id().context("the game exited at once")?;
+    let program = cmd.program.to_string_lossy().into_owned();
+    let launched = Launched(std::iter::once(program).chain(cmd.args.clone()).collect());
+    let started = launched.clone();
     let (exit_tx, exit_rx) = watch::channel(None);
     let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
@@ -665,16 +702,32 @@ pub async fn spawn(
                 success: false,
             },
         };
+        // The wrapper is gone and its game isn't: the game may be saving, so its folder isn't free
+        // yet. Its own exit code can't be read; the wrapper's stands.
+        while started.outlives(pid).await {
+            tokio::select! {
+                _ = tokio::time::sleep(LEFT_POLL) => {}
+                msg = kill_rx.recv() => match msg {
+                    Some(()) => crate::stop::kill_left(pid, &started.0),
+                    // Every handle is gone: nobody waits for the exit any more.
+                    None => return,
+                },
+            }
+        }
         let _ = exit_tx.send(Some(exit));
     });
     Ok(GameProcess {
         pid,
+        launched,
         instance,
         log_path,
         exit: exit_rx,
         kill: kill_tx,
     })
 }
+
+/// How often a game whose wrapper is gone is checked for its exit.
+const LEFT_POLL: Duration = Duration::from_millis(100);
 
 /// How often a game from an earlier launcher session is checked for its exit.
 const ADOPTED_POLL: Duration = Duration::from_secs(1);
@@ -685,6 +738,8 @@ impl GameProcess {
     /// end counts as a normal exit; the exit is seen within [`ADOPTED_POLL`]. Stop and kill work
     /// as for a game started here.
     pub fn adopt(pid: u32, instance: impl Into<Instance>, log_path: PathBuf) -> GameProcess {
+        let launched = Launched(crate::stop::command_line(pid).into());
+        let started = launched.clone();
         let (exit_tx, exit_rx) = watch::channel(None);
         let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<()>();
         tokio::spawn(async move {
@@ -693,12 +748,13 @@ impl GameProcess {
                 tokio::select! {
                     _ = tick.tick() => {}
                     msg = kill_rx.recv() => match msg {
-                        Some(()) => adopted::kill(pid),
+                        Some(()) if adopted::alive(pid) => adopted::kill(pid),
+                        Some(()) => crate::stop::kill_left(pid, &started.0),
                         // Every handle is gone: nobody waits for the exit any more.
                         None => return,
                     },
                 }
-                if !adopted::alive(pid) {
+                if !adopted::alive(pid) && !started.outlives(pid).await {
                     break;
                 }
             }
@@ -709,6 +765,7 @@ impl GameProcess {
         });
         GameProcess {
             pid,
+            launched,
             instance: instance.into(),
             log_path,
             exit: exit_rx,
